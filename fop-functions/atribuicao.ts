@@ -54,6 +54,11 @@ export function normalizeCanal(v: unknown): string | null {
     "facebook.com": "meta",
     ig: "instagram",
     "instagram.com": "instagram",
+    // Demais códigos do {{site_source_name}} do Meta: WhatsApp, Audience Network
+    // e Messenger. "whatsapp" por extenso é consultor/disparo e fica de fora.
+    wa: "meta",
+    an: "meta",
+    msg: "meta",
     "paid_social": "paid-social",
     "paidsocial": "paid-social",
     paid: "paid-social",
