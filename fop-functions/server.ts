@@ -10,6 +10,7 @@ import { cleanCnpj, findCnpjDeep } from "./cnpj.ts";
 import { backfillWon, preencherPipelines } from "./backfill-integradores.ts";
 import { extractPipelineId, isFunilDeVenda } from "./funis.ts";
 import { resolverAtribuicaoDoDeal } from "./atribuicao.ts";
+import { decidirEnvioCrm, EVENTOS_COM_FORM, JANELA_FORM_DIAS } from "./sinal-midia.ts";
 import { buildResult, type Canal } from "./utm-builder.ts";
 import { buildAppleLink, buildPlayLink, buildSmartLink, slug } from "./app-links.ts";
 import {
@@ -46,6 +47,10 @@ const CAPI_ENABLED = Deno.env.get("CAPI_ENABLED") === "true";
 // (sinal de mídia). Grava no banco sempre. Ver comentário no gate, em
 // processRdEvent. Default LIGADO — desligar só por decisão explícita.
 const REQUIRE_SESSION_FOR_CAPI = Deno.env.get("RD_SYNC_CAPI_REQUIRE_SESSION") !== "false";
+
+// Formulário do site nos 90 dias antes do negócio conta como sinal, só para
+// Schedule e 1ª compra (ver sinal-midia.ts). Default LIGADO; rollback = "false".
+const USE_FORM_90D = Deno.env.get("RD_SYNC_CAPI_FORM_90D") !== "false";
 
 
 // ─────────────────────────── rd-sync: mapas ─────────────────────────────────
@@ -602,7 +607,29 @@ async function processRdEvent(params: {
   // ip_address/user_agent entram junto: a Meta lista os dois como recomendados
   // e o fop-db já os guardava sem nunca enviá-los (achado de 04/set/2026). Vêm
   // da MESMA sessão que o fbp/fbc, então descrevem o mesmo navegador de origem.
-  const attribSession = atrib.session_id
+  // Sem UTM/sessão no negócio, procura o formulário do site nos 90 dias antes
+  // dele (só para Schedule e 1ª compra). A sessão desse formulário vira a
+  // sessão de origem: é dela que saem fbp/fbc/ip/ua para o casamento na Meta.
+  const criadoEmDeal =
+    ((body.document as Record<string, unknown> | undefined)?.created_at as string) || null;
+  const precisaForm = USE_FORM_90D && REQUIRE_SESSION_FOR_CAPI &&
+    atrib.fonte !== "crm_utm" && atrib.fonte !== "sessao_anterior" &&
+    EVENTOS_COM_FORM.has(finalEventName);
+  const formRecente = precisaForm
+    ? await one<{ session_id: string | null }>(
+      `SELECT session_id FROM public.events
+        WHERE integrador_id = $1
+          AND event_name = 'Lead' AND event_source = 'website'
+          AND created_at >= COALESCE($2::timestamptz, now()) - make_interval(days => $3::int)
+          AND created_at <= COALESCE($2::timestamptz, now()) + interval '1 hour'
+        ORDER BY created_at DESC
+        LIMIT 1`,
+      [integrador.id, criadoEmDeal, JANELA_FORM_DIAS],
+    )
+    : null;
+  const sessaoOrigemId = atrib.session_id || formRecente?.session_id || null;
+
+  const attribSession = sessaoOrigemId
     ? await one<{
       fbp: string | null;
       fbc: string | null;
@@ -610,7 +637,7 @@ async function processRdEvent(params: {
       user_agent: string | null;
     }>(
       "SELECT fbp, fbc, ip_address, user_agent FROM public.sessions WHERE session_id = $1",
-      [atrib.session_id],
+      [sessaoOrigemId],
     )
     : null;
 
@@ -698,8 +725,16 @@ async function processRdEvent(params: {
   // Sinal de midia = a origem DESTE deal e midia (UTM no deal ou sessao anterior
   // a ele), nao "o integrador tem alguma sessao". Isso impede recompra de
   // carteira de vazar ao Meta so porque a empresa visitou a LP algum dia.
-  const temSinalDeMidia = atrib.fonte === "crm_utm" || atrib.fonte === "sessao_anterior";
-  if (!temSinalDeMidia && REQUIRE_SESSION_FOR_CAPI) {
+  // Desde 28/dez/2026 a decisão mora em sinal-midia.ts: além da regra acima,
+  // formulário do site nos 90 dias antes do negócio libera Schedule e 1ª compra.
+  const decisao = decidirEnvioCrm({
+    evento: finalEventName,
+    fonte: atrib.fonte,
+    temFormRecente: !!formRecente,
+    exigirSinal: REQUIRE_SESSION_FOR_CAPI,
+    usarForm: USE_FORM_90D,
+  });
+  if (!decisao.envia) {
     await update("public.events", { meta_capi_status: "sem_sinal_midia" }, "event_id", eventId);
     return { event: finalEventName, capi: false };
   }
